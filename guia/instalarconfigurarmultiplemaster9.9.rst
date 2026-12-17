@@ -1,5 +1,4 @@
-OpenLDAP Multi-Master en Rocky Linux 9.9
-Guía con Buenas Prácticas
+OpenLDAP Multi-Master en Rocky Linux 9.9 Guía con Buenas Prácticas
 ==========================================================
 
 :Fecha: 2026
