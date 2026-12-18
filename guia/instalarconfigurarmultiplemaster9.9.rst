@@ -1,7 +1,8 @@
+
+OpenLDAP Multi-Master + SUDO Centralizado en Rocky Linux 9.9Guía completa con buenas prácticas
 ==========================================================
-OpenLDAP Multi-Master + SUDO Centralizado en Rocky Linux 9.9
-Guía completa con buenas prácticas
-==========================================================
+
+
 
 :Fecha: 2026
 :Sistema: Rocky Linux 9.9
