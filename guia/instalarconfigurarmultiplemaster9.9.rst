@@ -1,4 +1,6 @@
-OpenLDAP Multi-Master en Rocky Linux 9.9 Guía con Buenas Prácticas
+==========================================================
+OpenLDAP Multi-Master + SUDO Centralizado en Rocky Linux 9.9
+Guía completa con buenas prácticas
 ==========================================================
 
 :Fecha: 2026
@@ -35,7 +37,7 @@ las siguientes correcciones:
 | ``olcRootPW`` en cn=config | Presente                   | Omitido; solo SASL EXTERNAL             |
 +----------------------------+----------------------------+------------------------------------------+
 | Índices                    | Solo ``entryUUID``,        | Índices completos según consultas        |
-|                            | ``entryCSN``               | típicas                                  |
+|                            | ``entryCSN``               | típicas + ``sudoUser``                   |
 +----------------------------+----------------------------+------------------------------------------+
 | ``olcTLSProtocolMin``      | No especificado            | ``3.3`` (TLS 1.2 mínimo)                 |
 +----------------------------+----------------------------+------------------------------------------+
@@ -44,6 +46,8 @@ las siguientes correcciones:
 | Sincronización de reloj    | No mencionada              | NTP obligatorio (chrony)                 |
 +----------------------------+----------------------------+------------------------------------------+
 | ``slapadd`` con SID        | No mencionado              | Usar ``-S`` con SID válido               |
++----------------------------+----------------------------+------------------------------------------+
+| Schema SUDO                | Conversión manual          | Importar ``schema.olcSudo`` incluido     |
 +----------------------------+----------------------------+------------------------------------------+
 
 .. note::
@@ -405,6 +409,9 @@ Crear ``olcdatabasemdb.ldif``::
     add: olcDbIndex
     olcDbIndex: mail eq,pres
     -
+    add: olcDbIndex
+    olcDbIndex: sudoUser eq
+    -
     add: olcMultiProvider
     olcMultiProvider: TRUE
 
@@ -412,9 +419,8 @@ Crear ``olcdatabasemdb.ldif``::
 
    **Índices**: Solo ``entryUUID`` y ``entryCSN`` son insuficientes para
    un directorio en producción. Se agregan índices para los atributos de
-   búsqueda más comunes (``uid``, ``cn``, ``sn``, ``objectClass``,
-   ``member``, ``mail``). La guía oficial recomienda indexar según las
-   consultas reales.
+   búsqueda más comunes. El índice ``sudoUser`` es **obligatorio** para
+   que las consultas sudo sean eficientes.
 
 Aplicar::
 
@@ -438,8 +444,8 @@ Aplicar::
 5. Esquemas y estructura de directorio
 ======================================
 
-5.1 Cargar esquemas
--------------------
+5.1 Cargar esquemas base
+------------------------
 
 ::
 
@@ -475,10 +481,270 @@ Aplicar::
     ldapadd -x -W -D "cn=ldapadm,dc=dominio,dc=local" -f base.ldif
 
 
-6. Verificación de replicación
+6. Integración de SUDO centralizado vía OpenLDAP
+================================================
+
+6.1 Importar el schema SUDO (método recomendado)
+------------------------------------------------
+
+El paquete ``sudo`` en Rocky Linux 9.9 incluye el archivo de schema en
+formato OLC. Verificar primero::
+
+    rpm -ql sudo | grep -i schema
+
+Si existe ``/usr/share/doc/sudo/schema.olcSudo``, importarlo
+directamente::
+
+    ldapadd -Y EXTERNAL -H ldapi:/// -f /usr/share/doc/sudo/schema.olcSudo
+
+Salida esperada::
+
+    adding new entry "cn=sudo,cn=schema,cn=config"
+
+Verificar la carga del schema::
+
+    ldapsearch -Y EXTERNAL -H ldapi:/// -b "cn=schema,cn=config" "(cn=*sudo*)" dn
+
+Debe devolver ``cn=sudo,cn=schema,cn=config``.
+
+.. note::
+
+   **Método alternativo** (solo si ``schema.olcSudo`` no existe): convertir
+   ``schema.OpenLDAP`` usando ``slaptest``. El procedimiento completo está
+   documentado en la sección 6.7 de esta guía.
+
+6.2 Crear la unidad organizativa SUDOers
+----------------------------------------
+
+::
+
+    dn: ou=SUDOers,dc=dominio,dc=local
+    objectClass: top
+    objectClass: organizationalUnit
+    ou: SUDOers
+    description: Contenedor de reglas sudo centralizadas
+
+::
+
+    ldapadd -x -W -D "cn=ldapadm,dc=dominio,dc=local" -f sudoersou.ldif
+
+6.3 Crear la entrada defaults
+-----------------------------
+
+``sudoers.ldap`` busca primero ``cn=defaults``; si existe, sus
+``sudoOption`` se aplican globalmente::
+
+    dn: cn=defaults,ou=SUDOers,dc=dominio,dc=local
+    objectClass: top
+    objectClass: sudoRole
+    cn: defaults
+    description: Opciones globales de sudo
+    sudoOption: !visiblepw
+    sudoOption: always_set_home
+    sudoOption: env_reset
+    sudoOption: secure_path = /sbin:/bin:/usr/sbin:/usr/bin
+    sudoOrder: 1
+
+::
+
+    ldapadd -x -W -D "cn=ldapadm,dc=dominio,dc=local" -f sudoers_defaults.ldif
+
+6.4 Crear reglas de roles de usuario
+------------------------------------
+
+**Otorgar a un usuario privilegios sudo completos** (equivalente a
+``usuario ALL=(ALL:ALL) ALL``)::
+
+    dn: cn=sudo,ou=SUDOers,dc=dominio,dc=local
+    objectClass: top
+    objectClass: sudoRole
+    cn: sudo
+    sudoUser: cgomez
+    sudoHost: ALL
+    sudoRunAsUser: ALL
+    sudoCommand: ALL
+    sudoOrder: 10
+
+**Permitir solo comandos específicos**::
+
+    dn: cn=cmdrole,ou=SUDOers,dc=dominio,dc=local
+    objectClass: top
+    objectClass: sudoRole
+    cn: cmdrole
+    sudoUser: bgomez
+    sudoHost: ALL
+    sudoRunAsUser: ALL
+    sudoCommand: /usr/sbin/useradd
+    sudoOrder: 20
+
+**NOPASSWD (sin contraseña)**::
+
+    dn: cn=lsanche,ou=SUDOers,dc=dominio,dc=local
+    objectClass: top
+    objectClass: sudoRole
+    cn: lsanche
+    sudoUser: lsanche
+    sudoHost: ALL
+    sudoRunAsUser: ALL
+    sudoCommand: ALL
+    sudoOption: !authenticate
+    sudoOrder: 30
+
+.. note::
+
+   ``sudoOption: !authenticate`` es la escritura LDAP de ``NOPASSWD:``.
+
+**Otorgar acceso basado en grupo Unix** (recomendado para gestión
+masiva)::
+
+    dn: cn=%sysadmins,ou=SUDOers,dc=dominio,dc=local
+    objectClass: top
+    objectClass: sudoRole
+    cn: %sysadmins
+    sudoUser: %sysadmins
+    sudoHost: ALL
+    sudoRunAsUser: ALL
+    sudoRunAsGroup: ALL
+    sudoCommand: ALL
+    sudoOrder: 40
+
+Aplicar todas las reglas::
+
+    ldapadd -x -W -D "cn=ldapadm,dc=dominio,dc=local" -f sudo_rules.ldif
+
+6.5 Agregar usuarios a un rol existente
+---------------------------------------
+
+::
+
+    dn: cn=sudo,ou=SUDOers,dc=dominio,dc=local
+    changetype: modify
+    add: sudoUser
+    sudoUser: jgoncalves
+
+::
+
+    ldapmodify -Y EXTERNAL -H ldapi:/// -f add-user-sudo.ldif
+
+6.6 Verificar las reglas sudo en LDAP
+-------------------------------------
+
+::
+
+    export SUDOERS_BASE="ou=SUDOers,dc=dominio,dc=local"
+    ldapsearch -x -H ldaps://ldapsrv1.dominio.local \
+      -D "cn=ldapadm,dc=dominio,dc=local" -W \
+      -b "$SUDOERS_BASE" "(objectClass=sudoRole)" sudoUser sudoCommand sudoOption
+
+6.7 Método alternativo: conversión manual del schema (solo si es necesario)
+---------------------------------------------------------------------------
+
+Si ``/usr/share/doc/sudo/schema.olcSudo`` no existe, convertir
+``schema.OpenLDAP``::
+
+    # Verificar ubicación del schema
+    rpm -ql sudo | grep -i schema
+    # Comúnmente: /usr/share/doc/sudo/schema.OpenLDAP
+
+    # Crear configuración de conversión
+    cat > /tmp/schema_conv.conf << 'EOF'
+    include /usr/share/doc/sudo/schema.OpenLDAP
+    EOF
+
+    # Convertir a LDIF
+    mkdir -p /tmp/ldif
+    slaptest -f /tmp/schema_conv.conf -F /tmp/ldif/
+
+    # Limpiar metadatos generados automáticamente
+    sed -e '/^#/d' \
+        -e '/^dn: /s/$/,cn=schema,cn=config/g' \
+        -e 's/{[[:digit:]]*}//g' \
+        -e '/^structuralObjectClass/d' \
+        -e '/^entryUUID/d' \
+        -e '/^creatorsName/d' \
+        -e '/^createTimestamp/d' \
+        -e '/^entryCSN/d' \
+        -e '/^modifiersName/d' \
+        -e '/^modifyTimestamp/d' \
+        < /tmp/ldif/cn=config/cn=schema/cn=\{0\}sudo.ldif \
+        > /etc/openldap/schema/sudo.ldif
+
+    chown ldap:ldap /etc/openldap/schema/sudo.ldif
+    ldapadd -Y EXTERNAL -H ldapi:/// -f /etc/openldap/schema/sudo.ldif
+
+
+7. Configuración del cliente LDAP para SUDO
+===========================================
+
+7.1 Configurar sudo-ldap.conf
+-----------------------------
+
+::
+
+    vi /etc/sudo-ldap.conf
+
+Agregar::
+
+    uri ldaps://ldapsrv1.dominio.local
+    sudoers_base ou=SUDOers,dc=dominio,dc=local
+
+.. note::
+
+   Si el entorno exige TLS (esta guía ya exige ``ssf=128``), usar
+   ``ldaps://``. Si se usa ``ldap://``, se debe configurar StartTLS.
+
+7.2 Configurar nsswitch.conf
+----------------------------
+
+::
+
+    vi /etc/nsswitch.conf
+
+Modificar la línea ``sudoers``::
+
+    sudoers: files ldap
+
+.. important::
+
+   **Nota sobre SSSD en RHEL 9**: En Rocky Linux 9.9, si el cliente ya usa
+   SSSD para autenticación LDAP, se puede usar ``sudoers: files sss`` y
+   SSSD obtiene las reglas sudo de LDAP a través del proveedor ``ldap``.
+   Sin embargo, existen reportes de que en RHEL 9 ``files sss`` puede no
+   funcionar correctamente para sudo si SSSD no está configurado con
+   ``sudo_provider = ldap`` y el servicio ``sudo`` habilitado.
+   El método ``files ldap`` depende directamente del módulo ``sudo`` para
+   consultar LDAP, sin pasar por SSSD, y es más directo.
+
+   Si se opta por SSSD, la configuración en ``/etc/sssd/sssd.conf`` debe
+   incluir::
+
+       [sssd]
+       services = nss, pam, sudo
+       domains = default
+
+       [domain/default]
+       id_provider = ldap
+       auth_provider = ldap
+       sudo_provider = ldap
+       ldap_uri = ldaps://ldapsrv1.dominio.local
+       ldap_search_base = dc=dominio,dc=local
+       ldap_sudo_search_base = ou=SUDOers,dc=dominio,dc=local
+
+7.3 Verificar en el cliente
+---------------------------
+
+Iniciar sesión con un usuario LDAP (como ``cgomez``) y ejecutar::
+
+    sudo -l
+
+Se deben listar los permisos sudo obtenidos de LDAP. Si aparece
+``!authenticate``, la ejecución de ``sudo`` no solicitará contraseña.
+
+
+8. Verificación de replicación
 ==============================
 
-6.1 Crear usuario de prueba en ldapsrv1
+8.1 Crear usuario de prueba en ldapsrv1
 ---------------------------------------
 
 ::
@@ -505,14 +771,14 @@ Aplicar::
 
     ldapadd -x -W -D "cn=ldapadm,dc=dominio,dc=local" -f user.ldif
 
-6.2 Buscar en ldapsrv2
+8.2 Buscar en ldapsrv2
 ----------------------
 
 ::
 
     ldapsearch -x -H ldaps://ldapsrv2.dominio.local -D "cn=ldapadm,dc=dominio,dc=local" -W -b dc=dominio,dc=local "(uid=ldaptest)"
 
-6.3 Prueba de escritura bidireccional
+8.3 Prueba de escritura bidireccional
 -------------------------------------
 
 Establecer contraseña desde ldapsrv2::
@@ -521,7 +787,7 @@ Establecer contraseña desde ldapsrv2::
 
 Verificar en ldapsrv1 que la contraseña se sincronizó.
 
-6.4 Verificar contextCSN
+8.4 Verificar contextCSN
 ------------------------
 
 ::
@@ -530,8 +796,15 @@ Verificar en ldapsrv1 que la contraseña se sincronizó.
 
 El ``contextCSN`` de ambos nodos debe ser consistente.
 
+8.5 Verificar replicación de reglas sudo
+----------------------------------------
 
-7. Solución de problemas
+Crear una regla sudo en ldapsrv1 y buscarla en ldapsrv2::
+
+    ldapsearch -x -H ldaps://ldapsrv2.dominio.local -D "cn=ldapadm,dc=dominio,dc=local" -W -b "ou=SUDOers,dc=dominio,dc=local" "(cn=sudo)"
+
+
+9. Solución de problemas
 ========================
 
 +--------------------------------------+--------------------------------------+--------------------------------------+
@@ -552,14 +825,25 @@ El ``contextCSN`` de ambos nodos debe ser consistente.
 | ``slapadd`` genera CSN inválido      | SID ``000`` en CSNs generados        | Usar ``slapadd -S <SID>`` al cargar  |
 |                                      |                                      | datos iniciales                      |
 +--------------------------------------+--------------------------------------+--------------------------------------+
+| Sudo no encuentra reglas en LDAP     | ``sudoUser`` no indexado             | Agregar ``olcDbIndex: sudoUser eq``  |
+|                                      |                                      | y reiniciar slapd                    |
++--------------------------------------+--------------------------------------+--------------------------------------+
+| Sudo falla con ``files sss``         | SSSD sin ``sudo_provider`` o         | Usar ``sudoers: files ldap`` o       |
+|                                      | servicio ``sudo`` deshabilitado      | configurar SSSD correctamente        |
++--------------------------------------+--------------------------------------+--------------------------------------+
+| Schema sudo no carga                 | Archivo OLC inexistente o formato    | Usar ``schema.olcSudo`` incluido o   |
+|                                      | incorrecto                           | convertir ``schema.OpenLDAP``        |
++--------------------------------------+--------------------------------------+--------------------------------------+
 
 
-8. Referencias
-==============
+10. Referencias
+===============
 
 - OpenLDAP 2.6 Administrator's Guide — N-Way Multi-Provider
 - OpenLDAP 2.6 Administrator's Guide — Indexing
 - ``slapd-mdb(5)`` — LMDB backend
-- LDAP Security Hardening — Transport, ACLs, binds
-- UK Government — Open port 389 risks
-- ADR sobre LDAPS vs LDAP plano
+- ``sudoers.ldap(5)`` — sudo LDAP configuration
+- Sudo README.LDAP — schema y configuración
+- Guía de integración sudo + OpenLDAP en RHEL
+- Conversión de schema sudo a LDIF
+- Troubleshooting SSSD sudo en RHEL 9
